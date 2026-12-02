@@ -1,39 +1,78 @@
-name: Frontend production dependency diagnostic
-on:
-  push:
-    branches: [codex/verify-gpt2400-runtime]
-permissions:
-  contents: read
-jobs:
-  baseline:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: 4c8ded3e60285a5f3203d8f0383e4f6904aaffc5
-          persist-credentials: false
-      - name: Verify exact baseline
-        run: |
-          test "$(git rev-parse HEAD)" = "4c8ded3e60285a5f3203d8f0383e4f6904aaffc5"
-          git rev-parse HEAD > source.txt
-          sha256sum frontend/nextjs/package.json frontend/nextjs/package-lock.json frontend/nextjs/next.config.mjs > inputs.sha256
-      - name: Reproduce production configuration failure
-        run: |
-          set +e
-          docker run --rm -v "$PWD:/src" -w /src/frontend/nextjs node:18.17.0-alpine@sha256:58878e9e1ed3911bdd675d576331ed8838fc851607aed3bb91e25dfaffab3267 sh -ec 'node --version; npm --version; npm ci --legacy-peer-deps --no-audit --no-fund; npm prune --production --no-audit --no-fund; NODE_ENV=production node next.config.mjs' > runtime.log 2>&1
-          code=$?
-          set -e
-          cat runtime.log
-          printf '%s\n' "$code" > exit.txt
-          test "$code" -ne 0
-          grep -F "Cannot find package '@ducanh2912/next-pwa'" runtime.log
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: baseline-production-config
-          path: |
-            runtime.log
-            source.txt
-            inputs.sha256
-            exit.txt
+{
+  "name": "Frontend production dependency comparison",
+  "on": {
+    "push": {
+      "branches": [
+        "codex/verify-gpt2400-runtime"
+      ]
+    },
+    "workflow_dispatch": {}
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "jobs": {
+    "comparison": {
+      "name": "${{ matrix.phase }}",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 30,
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "include": [
+            {
+              "phase": "baseline",
+              "source": "4c8ded3e60285a5f3203d8f0383e4f6904aaffc5",
+              "expected": 1
+            },
+            {
+              "phase": "candidate",
+              "source": "7469f5a396eb1eb7d2b541b4169d4245e0542a85",
+              "expected": 0
+            }
+          ]
+        }
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@v5",
+          "with": {
+            "ref": "${{ matrix.source }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Verify exact source",
+          "run": "test \"$(git rev-parse HEAD)\" = \"${{ matrix.source }}\"\ngit rev-parse HEAD > source.txt\nsha256sum frontend/nextjs/package.json frontend/nextjs/package-lock.json frontend/nextjs/next.config.mjs > inputs.sha256\n"
+        },
+        {
+          "name": "Actual production installation and config entrypoint",
+          "run": "set +e\ndocker run --rm -v \"$PWD:/src\" -w /src/frontend/nextjs node:18.17.0-alpine@sha256:58878e9e1ed3911bdd675d576331ed8838fc851607aed3bb91e25dfaffab3267 sh -ec 'node --version; npm --version; npm ci --legacy-peer-deps --no-audit --no-fund; npm prune --production --no-audit --no-fund; NODE_ENV=production node next.config.mjs' > runtime.log 2>&1\ncode=$?\nset -e\ncat runtime.log\nprintf '%s\\n' \"$code\" > exit.txt\ntest \"$code\" -eq \"${{ matrix.expected }}\"\nif [ \"${{ matrix.phase }}\" = baseline ]; then\n  grep -F \"Cannot find package '@ducanh2912/next-pwa'\" runtime.log\nfi\ngit diff --stat > prune-working-tree.log\ngit restore --source=HEAD -- frontend/nextjs/package.json frontend/nextjs/package-lock.json\ngit diff --exit-code\nsha256sum -c inputs.sha256\n"
+        },
+        {
+          "name": "Build actual frontend Dockerfile",
+          "if": "matrix.phase == 'candidate'",
+          "run": "set +e\ndocker build --progress=plain -t gpt2400-runtime:test -f frontend/nextjs/Dockerfile frontend/nextjs > docker-build.log 2>&1\ncode=$?\nset -e\ncat docker-build.log\nprintf '%s\\n' \"$code\" > docker-build-exit.txt\ntest \"$code\" -eq 0\ndocker image inspect gpt2400-runtime:test > frontend-image.json\n"
+        },
+        {
+          "name": "Start actual image and fetch homepage",
+          "if": "matrix.phase == 'candidate'",
+          "run": "docker run -d --name gpt2400-runtime -p 127.0.0.1:3000:3000 gpt2400-runtime:test > container-id.txt\nset +e\ncurl --silent --show-error --fail --retry 30 --retry-delay 2 --retry-all-errors -D response-headers.txt -o homepage.html http://127.0.0.1:3000/\ncode=$?\nset -e\nprintf '%s\\n' \"$code\" > http-exit.txt\ndocker logs gpt2400-runtime > container.log 2>&1\ndocker inspect gpt2400-runtime > container-state.json\ntest \"$code\" -eq 0\ntest \"$(docker inspect --format '{{.State.Running}}' gpt2400-runtime)\" = true\ngrep -qi '<html' homepage.html\n"
+        },
+        {
+          "uses": "actions/upload-artifact@v4",
+          "if": "always()",
+          "with": {
+            "name": "${{ matrix.phase }}-runtime-evidence",
+            "path": "runtime.log\nsource.txt\ninputs.sha256\nexit.txt\nprune-working-tree.log\ndocker-build.log\ndocker-build-exit.txt\nfrontend-image.json\ncontainer-id.txt\nresponse-headers.txt\nhttp-exit.txt\ncontainer.log\ncontainer-state.json\nhomepage.html"
+          }
+        },
+        {
+          "name": "Stop temporary test container",
+          "if": "always() && matrix.phase == 'candidate'",
+          "run": "docker rm -f gpt2400-runtime || true"
+        }
+      ]
+    }
+  }
+}
