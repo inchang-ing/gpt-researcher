@@ -1,0 +1,39 @@
+name: Frontend production dependency diagnostic
+on:
+  push:
+    branches: [codex/verify-gpt2400-runtime]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 4c8ded3e60285a5f3203d8f0383e4f6904aaffc5
+          persist-credentials: false
+      - name: Verify exact baseline
+        run: |
+          test "$(git rev-parse HEAD)" = "4c8ded3e60285a5f3203d8f0383e4f6904aaffc5"
+          git rev-parse HEAD > source.txt
+          sha256sum frontend/nextjs/package.json frontend/nextjs/package-lock.json frontend/nextjs/next.config.mjs > inputs.sha256
+      - name: Reproduce production configuration failure
+        run: |
+          set +e
+          docker run --rm -v "$PWD:/src" -w /src/frontend/nextjs node:18.17.0-alpine sh -ec 'node --version; npm --version; npm ci --legacy-peer-deps --no-audit --no-fund; npm prune --production --no-audit --no-fund; NODE_ENV=production node --input-type=module -e "await import("./next.config.mjs")"' > runtime.log 2>&1
+          code=$?
+          set -e
+          cat runtime.log
+          printf '%s\n' "$code" > exit.txt
+          test "$code" -ne 0
+          grep -F "Cannot find package '@ducanh2912/next-pwa'" runtime.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: baseline-production-config
+          path: |
+            runtime.log
+            source.txt
+            inputs.sha256
+            exit.txt
